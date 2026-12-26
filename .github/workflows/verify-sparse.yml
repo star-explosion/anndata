@@ -33,6 +33,8 @@ jobs:
           test "$(git rev-parse HEAD~2)" = "5033e09cc4c10bd348158b20d2a83a8898c89094"
           git diff --binary HEAD~2 HEAD > "$RUNNER_TEMP/change.diff"
           git diff --stat HEAD~2 HEAD
+          git fetch https://github.com/scverse/anndata.git "refs/tags/*:refs/tags/*"
+          git describe --tags --always
           git worktree add --detach ../before HEAD~2
           if [ "${{ matrix.revision }}" = latest ]; then
             git fetch --no-tags https://github.com/scverse/anndata.git 6a610ff24394ced8cb18bdc06afe27bab75afc89
