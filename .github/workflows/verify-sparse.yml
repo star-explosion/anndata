@@ -1,0 +1,121 @@
+name: Compare anndata memory and sparse results
+on:
+  push:
+    branches: ['verify/sparse-0d42685']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [original, latest]
+    env:
+      NUMBA_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0d42685cb39c1843485f83adf3d7faaa3bb3241b
+          path: after
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Reconstruct both checkouts
+        run: |
+          cd after
+          test "$(git rev-parse HEAD)" = "0d42685cb39c1843485f83adf3d7faaa3bb3241b"
+          test "$(git rev-parse HEAD~2)" = "5033e09cc4c10bd348158b20d2a83a8898c89094"
+          git diff --binary HEAD~2 HEAD > "$RUNNER_TEMP/change.diff"
+          git diff --stat HEAD~2 HEAD
+          git worktree add --detach ../before HEAD~2
+          if [ "${{ matrix.revision }}" = latest ]; then
+            git fetch --no-tags https://github.com/scverse/anndata.git 6a610ff24394ced8cb18bdc06afe27bab75afc89
+            git checkout --detach 6a610ff24394ced8cb18bdc06afe27bab75afc89
+            git -C ../before checkout --detach 6a610ff24394ced8cb18bdc06afe27bab75afc89
+            git apply --check "$RUNNER_TEMP/change.diff"
+            git apply "$RUNNER_TEMP/change.diff"
+          fi
+          for file in src/anndata/_io/h5ad.py tests/test_io_conversion.py; do
+            git diff --exit-code 0d42685cb39c1843485f83adf3d7faaa3bb3241b -- "$file"
+            git -C ../before diff --exit-code 5033e09cc4c10bd348158b20d2a83a8898c89094 -- "$file"
+          done
+          git -C ../before log -1 --oneline
+          git log -1 --oneline
+          python -m pip install -q --upgrade pip
+          python -m pip install -q -e ".[dask]" --group test-min fast-array-utils
+          python -m pip check
+      - name: Check sparse outputs and measure memory
+        run: |
+          export PYTHONPATH="$PWD/before/src"
+          python - <<'PY'
+          import anndata as ad
+          import numpy as np
+          x = np.random.default_rng(454).random((12001,3000),dtype=np.float32)
+          x[x>=0.01] = 0
+          ad.AnnData(x).write_h5ad("big.h5ad")
+          for typ in (np.float32,np.float64,np.int32):
+              y = np.arange(50*19).reshape(50,19).astype(typ)
+              y[y%7!=0] = 0
+              if typ!=np.int32:
+                  y[16,5] = np.nan
+              a = ad.AnnData(y)
+              a.raw = a.copy()
+              for c in (None,'gzip','lzf'):
+                  a.write_h5ad(f"small-{typ.__name__}-{c}.h5ad",compression=c)
+          PY
+          cat > compare.py <<'PY'
+          import anndata as ad, numpy as np, h5py, scipy
+          import sys, gc, tracemalloc, resource, pathlib
+          from scipy import sparse
+          side, size = sys.argv[1:]
+          assert pathlib.Path(ad.__file__).resolve().is_relative_to(pathlib.Path(side,'src').resolve())
+          def check(x,key):
+              parts = dict(data=x.data, indices=x.indices, indptr=x.indptr, shape=x.shape, fmt=x.format)
+              if side=='before':
+                  np.savez(key,**parts)
+              else:
+                  with np.load(key+'.npz') as expected:
+                      for k,v in parts.items():
+                          np.testing.assert_array_equal(np.asarray(v),expected[k],strict=True)
+          if size=='small':
+              print('ENV',ad.__file__,np.__version__,scipy.__version__,h5py.__version__)
+              n=0
+              for p in sorted(pathlib.Path().glob('small-*.h5ad')):
+                  for chunk in (50,17,1):
+                      for fmt in (sparse.csr_matrix,sparse.csc_matrix):
+                          a=ad.read_h5ad(p,as_sparse=('X','raw.X'),as_sparse_fmt=fmt,chunk_size=chunk)
+                          for x in (a.X,a.raw.X):
+                              assert isinstance(x,fmt)
+                              check(x,'case'+str(n))
+                              n+=1
+              print('CONTROL',side,n,'compressed/uncompressed X and raw.X outputs')
+          else:
+              gc.collect()
+              tracemalloc.start()
+              a=ad.read_h5ad('big.h5ad',as_sparse=('X',),chunk_size=int(size))
+              peak=tracemalloc.get_traced_memory()[1]/2**20
+              tracemalloc.stop()
+              rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
+              print('RESULT',side,size,a.X.nnz,round(peak,2),'MiB traced',round(rss,2),'MiB peak RSS')
+              check(a.X,'big'+size)
+          PY
+          for side in before after; do
+            export PYTHONPATH="$PWD/$side/src"
+            python compare.py "$side" small
+            python compare.py "$side" 12001
+          done
+          for rep in 1 2 3; do
+            for side in before after; do
+              PYTHONPATH="$PWD/$side/src" python compare.py "$side" 6000
+            done
+          done
+      - name: Run the affected test module
+        if: ${{ !cancelled() }}
+        working-directory: after
+        run: python -m pytest -q tests/test_io_conversion.py
