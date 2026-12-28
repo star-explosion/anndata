@@ -1,0 +1,121 @@
+name: Check CSR block lifetimes and peak memory on public counts
+on:
+  push:
+    branches: ['verify/csr-block-lifetime-0d42685']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: scverse/anndata
+          ref: refs/pull/2807/merge
+          path: after
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Verify merge and install dependencies
+        run: |
+          test "$(git -C after rev-parse HEAD)" = 73980d1e1358fa0b8b7d1c683d94b5b196bf5f25
+          test "$(git -C after rev-parse HEAD^1)" = 6a610ff24394ced8cb18bdc06afe27bab75afc89
+          test "$(git -C after rev-parse HEAD^2)" = 0d42685cb39c1843485f83adf3d7faaa3bb3241b
+          git -C after worktree add --detach ../before HEAD^1
+          git -C after diff --check HEAD^1 HEAD
+          git -C after diff HEAD^1 HEAD -- src
+          python -m pip install ./after
+          python -m pip check
+      - name: Repack only the public 10x matrix as dense float32 H5AD in both orientations
+        run: |
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/scverse/scirpy/c4d3d9a3f92a1a746487f3ac386b9828abf452ed/docs/tutorials/example_data/liao-2019-covid19/GSM4475052_C149_filtered_feature_bc_matrix.h5 -o counts.h5
+          test "$(wc -c < counts.h5)" = 8232336
+          PYTHONPATH="$PWD/before/src" python -u - <<'PY'
+          import anndata as ad, h5py, numpy as np
+          import scipy.sparse as sp
+          with h5py.File('counts.h5') as h:
+              x=h['matrix']
+              m=sp.csc_matrix(tuple(x[k][...] for k in ('data','indices','indptr')),shape=tuple(x['shape'][...]))
+          assert m.shape[0]>12000 and 2500<m.shape[1]<6000
+          assert m.min()>=0 and m.max()<2**24
+          for name,mat in [('genes',m),('cells',m.T)]:
+              ref=mat.tocsr().astype(np.float32)
+              ref.sum_duplicates()
+              ref.eliminate_zeros()
+              ref.sort_indices()
+              print('INPUT',name,ref.shape,ref.dtype,ref.nnz)
+              sp.save_npz(name+'.npz',ref,compressed=False)
+              dense=ref.toarray()
+              ad.AnnData(X=dense).write_h5ad(name+'.h5ad')
+              with h5py.File(name+'.h5ad') as h:
+                  assert isinstance(h['X'],h5py.Dataset) and h['X'].compression is None
+                  assert h['X'].shape==ref.shape and h['X'].dtype==ref.dtype
+              del dense
+          PY
+      - name: Separate weak reference probes from uninstrumented fresh-process RSS runs
+        run: |
+          cat > read.py <<'PY'
+          import gc, platform, resource, sys, weakref
+          from pathlib import Path
+          import anndata as ad, numpy as np, h5py, scipy
+          import scipy.sparse as sp
+          side,case,mode=sys.argv[1:]
+          assert Path(ad.__file__).resolve().is_relative_to(Path(side,'src').resolve())
+          name=case.split('-')[0]
+          how={} if '-' not in case else dict(chunk_size=1000)
+          block=how.get('chunk_size',6000)
+          refs=[]
+          live=[]
+          sizes=[]
+          if mode=='probe':
+              original=h5py.Dataset.__getitem__
+              def observe(self,key,*args,**kwargs):
+                  if self.name!='/X':
+                      return original(self,key,*args,**kwargs)
+                  live.append(sum(r() is not None for r in refs))
+                  a=original(self,key,*args,**kwargs)
+                  refs.append(weakref.ref(a))
+                  sizes.append(a.shape[0])
+                  return a
+              h5py.Dataset.__getitem__=observe
+          gc.collect()
+          out=ad.read_h5ad(name+'.h5ad',as_sparse=('X',),**how).X
+          rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
+          if mode=='probe':
+              print('PROBE',case,side,'rows',sizes,'previous blocks alive',live,flush=True)
+              assert sizes==[min(block,out.shape[0]-i) for i in range(0,out.shape[0],block)]
+              assert live==[0]+[int(side=='before')]*(len(sizes)-1)
+              assert all(r() is None for r in refs)
+              print('ENV',side,platform.python_version(),np.__version__,scipy.__version__,h5py.__version__,ad.__file__,flush=True)
+          assert sp.issparse(out) and out.format=='csr'
+          ref=sp.load_npz(name+'.npz')
+          assert out.shape==ref.shape
+          for k in ('data','indices','indptr'):
+              np.testing.assert_array_equal(getattr(out,k),getattr(ref,k),strict=True)
+          print('RSS',rss)
+          PY
+          python -u - <<'PY'
+          import os, subprocess, sys, statistics
+          from pathlib import Path
+          for case in ['genes','cells','cells-1000']:
+              rss={'before':[],'after':[]}
+              for i in range(5):
+                  mode='probe' if not i else 'rss'
+                  for side in (list(rss) if i%2==0 else list(rss)[::-1]):
+                      env=dict(os.environ,PYTHONPATH=str(Path(side,'src').resolve()))
+                      r=subprocess.run([sys.executable,'-u','read.py',side,case,mode],env=env,stdout=subprocess.PIPE,text=True)
+                      if not i or r.returncode:print(r.stdout,flush=True)
+                      r.check_returncode()
+                      if i:rss[side].append(float(r.stdout.split('RSS ')[-1]))
+              a,b=map(statistics.median,rss.values())
+              print('SAMPLES',case,rss)
+              print('RESULT',case,'peak RSS MiB medians',a,b,'delta',a-b,'percent',100*(a-b)/a)
+          print('MATCH 30/30 reads vs input CSR arrays, including 6 lifetime probes')
+          PY
